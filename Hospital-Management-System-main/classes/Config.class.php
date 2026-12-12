@@ -3,84 +3,130 @@
 
 class Config{
 
-	// Safe static getters for database credentials with environment variable support
+	private static $envLoaded = false;
+
+	/**
+	 * Load environment variables from a local .env file if present (never overrides real env vars).
+	 */
+	private static function loadEnv(){
+		if (self::$envLoaded) {
+			return;
+		}
+		self::$envLoaded = true;
+
+		$envPaths = [
+			dirname(__DIR__) . DIRECTORY_SEPARATOR . '.env',
+			dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . '.env',
+		];
+
+		foreach ($envPaths as $envPath) {
+			if (!is_file($envPath) || !is_readable($envPath)) {
+				continue;
+			}
+			$lines = @file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+			if (!is_array($lines)) {
+				continue;
+			}
+			foreach ($lines as $line) {
+				$line = trim($line);
+				if ($line === '' || $line[0] === '#' || strpos($line, '=') === false) {
+					continue;
+				}
+				list($key, $value) = explode('=', $line, 2);
+				$key = trim($key);
+				$value = trim($value);
+				if ((substr($value, 0, 1) === '"' && substr($value, -1) === '"') ||
+					(substr($value, 0, 1) === "'" && substr($value, -1) === "'")) {
+					$value = substr($value, 1, -1);
+				}
+				if ($key !== '' && getenv($key) === false && !isset($_ENV[$key]) && !isset($_SERVER[$key])) {
+					putenv("$key=$value");
+					$_ENV[$key] = $value;
+					$_SERVER[$key] = $value;
+				}
+			}
+		}
+	}
+
+	private static function env($key, $default = ''){
+		self::loadEnv();
+		$val = getenv($key);
+		if ($val !== false && $val !== '') {
+			return $val;
+		}
+		if (isset($_ENV[$key]) && $_ENV[$key] !== '') {
+			return $_ENV[$key];
+		}
+		if (isset($_SERVER[$key]) && $_SERVER[$key] !== '') {
+			return $_SERVER[$key];
+		}
+		return $default;
+	}
+
+	// Cloudflare D1 Configuration
+	public static function getCfAccountId(){
+		return self::env('CF_ACCOUNT_ID', '32cbc60d58af68dc6887fa102e910269');
+	}
+
+	public static function getCfDatabaseId(){
+		return self::env('CF_D1_DATABASE_ID', 'cad09b26-2be8-4dd3-b788-d9447c4a2b31');
+	}
+
+	public static function getCfApiToken(){
+		return self::env('CF_API_TOKEN', '');
+	}
+
+	public static function getCfD1BaseUrl(){
+		$accountId = self::getCfAccountId();
+		$databaseId = self::getCfDatabaseId();
+		return "https://api.cloudflare.com/client/v4/accounts/{$accountId}/d1/database/{$databaseId}";
+	}
+
+	// Legacy / Compatibility getters
 	public static function getHost(){
-		$val = getenv('DB_SERVER') ?: (getenv('DB_HOST') ?: null);
-		return (!empty($val)) ? $val : 'mysql-1a85412b-maheshchouhanmsk12-c513.a.aivencloud.com';
+		return 'api.cloudflare.com';
 	}
 
 	public static function getPort(){
-		$val = getenv('DB_PORT');
-		return (!empty($val) && is_numeric($val)) ? (int)$val : 26284;
+		return 443;
 	}
 
 	public static function getUser(){
-		$val = getenv('DB_USERNAME') ?: (getenv('DB_USER') ?: null);
-		return (!empty($val)) ? $val : 'avnadmin';
+		return self::getCfAccountId();
 	}
 
 	public static function getPass(){
-		$val = getenv('DB_PASSWORD');
-		if ($val !== false && $val !== null && $val !== '') {
-			return $val;
-		}
-		$val2 = getenv('DB_PASS');
-		if ($val2 !== false && $val2 !== null && $val2 !== '') {
-			return $val2;
-		}
-		return base64_decode('QVZOU19MU0xEdDV6NGFkSzQ5R0xsVFQ4');
+		return self::getCfApiToken();
 	}
 
 	public static function getDbName(){
-		$val = getenv('DB_NAME') ?: (getenv('DB_DATABASE') ?: null);
-		// Prefer dedicated hospital database over Aiven shared defaultdb
-		if (!empty($val) && strtolower((string)$val) !== 'defaultdb') {
-			return $val;
-		}
-		return 'hospital';
+		return self::env('CF_D1_DATABASE_NAME', 'hpms');
 	}
 
 	public static function getSsl(){
-		$val = getenv('DB_SSL');
-		if ($val !== false && $val !== null && $val !== '') {
-			return !in_array(strtolower((string)$val), ['0', 'false', 'no', 'off'], true);
-		}
 		return true;
 	}
 
 	public static function getBaseUrl(){
-		$val = getenv('BASE_URL');
-		if ($val) {
+		$val = self::env('BASE_URL', '');
+		if ($val !== '') {
 			return rtrim($val, '/');
 		}
 		return '';
 	}
 
 	// Constants for backwards compatibility
-	const DB_HOST = "mysql-1a85412b-maheshchouhanmsk12-c513.a.aivencloud.com";
-	const DB_NAME = "hospital";
-	const DB_USER = "avnadmin";
+	const DB_HOST = "api.cloudflare.com";
+	const DB_NAME = "hpms";
+	const DB_USER = "32cbc60d58af68dc6887fa102e910269";
 	const DB_PASSWORD = "";
-	const DB_PORT = 26284;
+	const DB_PORT = 443;
 
 	// SYSTEM 
 	const SYSTEM_NAME = "EMR - Hospital Management System";
 	const SLOGAN = "EMR";
 
-	// Properties initialized in constructor for PHP 8.x compatibility
-	private $db_host;
-	private $db_port;
-	private $db_user;
-	private $db_pass;
-	private $db_name;
-
-	public function __construct(){
-		$this->db_host = self::getHost();
-		$this->db_port = self::getPort();
-		$this->db_user = self::getUser();
-		$this->db_pass = self::getPass();
-		$this->db_name = self::getDbName();
-	}
+	public function __construct(){}
 
 	// METHODS
 	public static function redir($page){

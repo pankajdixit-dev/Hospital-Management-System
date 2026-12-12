@@ -1,17 +1,57 @@
 <?php 
 
 /*
-  This database class contains various db operations in the system .
-  Development of this class was inspired by EMR project (presented by JOYCE NASHA)
-  it contains complex structures that ease database operations in the whole system
-  
-  Copy Righted to MURANGA UNIVERSITY OF TECHNOLOGY
-  Credits to: 
-	TOTONA JOYCE NASHA - MUT STUDENT
-					(BACHELOR OF BUSINESS INFORMATION TECHNOLOGY)
-	
-	GLORY BE TO GOD
+  This database class contains various db operations in the system.
+  Adapted to use Cloudflare D1 REST API (SQLite over HTTPS) while preserving
+  all existing Db:: static method signatures and semantics.
 */
+
+class D1Statement{
+	private $rows = [];
+	private $cursor = 0;
+	private $changes = 0;
+	private $lastRowId = 0;
+
+	public function __construct(array $rows = [], $changes = 0, $lastRowId = 0){
+		$this->rows = array_values($rows);
+		$this->changes = (int)$changes;
+		$this->lastRowId = (int)$lastRowId;
+	}
+
+	public function rowCount(){
+		if (!empty($this->rows)) {
+			return count($this->rows);
+		}
+		return 0;
+	}
+
+	public function changes(){
+		return $this->changes;
+	}
+
+	public function lastInsertId(){
+		return $this->lastRowId;
+	}
+
+	public function fetch($mode = PDO::FETCH_ASSOC){
+		if ($this->cursor >= count($this->rows)) {
+			return false;
+		}
+		$row = $this->rows[$this->cursor++];
+		if ($mode === PDO::FETCH_NUM) {
+			return array_values($row);
+		}
+		return $row;
+	}
+
+	public function fetchAll($mode = PDO::FETCH_ASSOC){
+		if ($mode === PDO::FETCH_NUM) {
+			return array_map('array_values', $this->rows);
+		}
+		return $this->rows;
+	}
+}
+
 class Db{
 
 	// Constructor for PHP 8.x compatibility
@@ -22,416 +62,313 @@ class Db{
 		die("<div style='background:#f8d7da;color:#721c24;padding:20px;border-radius:5px;font-family:sans-serif;'><h3>Database Connection Error</h3><p>" . htmlspecialchars($msg) . "</p><p><a href='db_setup.php'>Click here to open Database Setup & Diagnostic Tool</a></p></div>");
 	}
 
-	public static function connect(){
-		static $db = null;
-		if ($db !== null) {
-			return $db;
+	private static function httpRequest($method, $url, $headers, $body = null){
+		if (function_exists('curl_init')) {
+			$ch = curl_init($url);
+			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+			curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+			curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+			curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+			curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+			if ($body !== null) {
+				curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+			}
+			$responseBody = curl_exec($ch);
+			$httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+			$curlErr = curl_error($ch);
+			curl_close($ch);
+
+			if ($responseBody === false) {
+				throw new Exception("Cloudflare D1 HTTP request failed: " . $curlErr);
+			}
+			return [$httpCode, $responseBody];
 		}
 
-		$host = Config::getHost();
-		$port = Config::getPort();
-		$dbname = Config::getDbName();
-		$user = Config::getUser();
-		$pass = Config::getPass();
-		$ssl = Config::getSsl();
-
-		$options = [
-			PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-			PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-			PDO::ATTR_TIMEOUT => 15
+		$opts = [
+			'http' => [
+				'method' => $method,
+				'header' => implode("\r\n", $headers),
+				'timeout' => 20,
+				'ignore_errors' => true,
+			]
 		];
-		if ($ssl) {
-			$options[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = false;
+		if ($body !== null) {
+			$opts['http']['content'] = $body;
 		}
-
-		try{
-			$dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
-			$db = new PDO($dsn, $user, $pass, $options);
-		} catch(Exception $e){
-			try {
-				$dsnFallback = "mysql:host={$host};port={$port};charset=utf8mb4";
-				$tmpDb = new PDO($dsnFallback, $user, $pass, $options);
-				$tmpDb->exec("CREATE DATABASE IF NOT EXISTS `{$dbname}`");
-				$dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
-				$db = new PDO($dsn, $user, $pass, $options);
-			} catch(Exception $e2) {
-				self::returnedSQlError($e); 
-			}
+		$ctx = stream_context_create($opts);
+		$responseBody = @file_get_contents($url, false, $ctx);
+		if ($responseBody === false) {
+			throw new Exception("Cloudflare D1 HTTP request failed (fopen/stream error).");
 		}
-
-		return $db;
+		$httpCode = 200;
+		if (isset($http_response_header[0]) && preg_match('/\s(\d{3})\s/', $http_response_header[0], $m)) {
+			$httpCode = (int)$m[1];
+		}
+		return [$httpCode, $responseBody];
 	}
 
-	public static function getMysqli(){
-		mysqli_report(MYSQLI_REPORT_OFF);
-		$conn = mysqli_init();
-		$conn->options(MYSQLI_OPT_CONNECT_TIMEOUT, 15);
+	/**
+	 * Execute a single parameterized SQL query against Cloudflare D1.
+	 */
+	public static function d1Query($sql, array $params = []){
+		$accountId = Config::getCfAccountId();
+		$dbId = Config::getCfDatabaseId();
+		$token = Config::getCfApiToken();
 
-		$host = Config::getHost();
-		$port = Config::getPort();
-		$dbname = Config::getDbName();
-		$user = Config::getUser();
-		$pass = Config::getPass();
-		$ssl = Config::getSsl();
-
-		$flags = 0;
-		if ($ssl) {
-			$conn->ssl_set(NULL, NULL, NULL, NULL, NULL);
-			$flags = MYSQLI_CLIENT_SSL;
+		if ($accountId === '' || $dbId === '' || $token === '') {
+			throw new Exception("Missing Cloudflare D1 credentials. Set CF_API_TOKEN, CF_ACCOUNT_ID, and CF_D1_DATABASE_ID.");
 		}
 
-		$connected = @$conn->real_connect($host, $user, $pass, $dbname, $port, NULL, $flags);
-		if (!$connected) {
-			$connInit = mysqli_init();
-			if ($ssl) {
-				$connInit->ssl_set(NULL, NULL, NULL, NULL, NULL);
-			}
-			if (@$connInit->real_connect($host, $user, $pass, NULL, $port, NULL, $flags)) {
-				$connInit->query("CREATE DATABASE IF NOT EXISTS `{$dbname}`");
-				$connInit->close();
-				$conn->real_connect($host, $user, $pass, $dbname, $port, NULL, $flags);
-			}
-		}
-		return $conn;
-	}
-
-	public static function insert($table, array $columns, array $colValues ){
-		$con = self::connect(); 
-		try{
-			$test = "INSERT INTO $table("; 
-				foreach ($columns as $key => $value) {
-					if($key == (count($columns) - 1)){
-						$test.= $value; 
-					} else {
-						$test.= $value.", "; 
-					}
-				}
-			$test.=	") VALUES("; 
-			    foreach ($columns as $key => $value) {
-			    	if($key == (count($columns) - 1)){
-						$test.= "?"; 
-					} else {
-						$test.= "?, "; 
-					}
-			    }
-			$test.= ") ";
-
-            $query = $con->prepare($test);
-            $paramsCount = count($colValues); 
-
-            $start = 0; 
-			while($start < $paramsCount){
-				$keyData = $start +1; 
-				$lastKey = count($colValues) + 1; 
-
-				if($start == count($colValues)){
-					$query->bindParam($lastKey, $colValues[$start]);
+		$payload = ['sql' => (string)$sql];
+		if (!empty($params)) {
+			$normalized = [];
+			foreach ($params as $p) {
+				if (is_bool($p)) {
+					$normalized[] = $p ? 1 : 0;
 				} else {
-					$query->bindParam($keyData, $colValues[$start]);
+					$normalized[] = $p;
 				}
+			}
+			$payload['params'] = $normalized;
+		}
 
-				$start ++; 
-			} 
+		$jsonPayload = json_encode($payload);
+		$url = Config::getCfD1BaseUrl() . "/query";
+		$headers = [
+			"Authorization: Bearer {$token}",
+			"Content-Type: application/json",
+		];
 
-			$query->execute(); 
+		list($httpCode, $responseBody) = self::httpRequest('POST', $url, $headers, $jsonPayload);
+		$decoded = json_decode($responseBody, true);
+
+		if (!is_array($decoded)) {
+			throw new Exception("Invalid JSON response from Cloudflare D1 (HTTP {$httpCode}).");
+		}
+
+		if (empty($decoded['success'])) {
+			$errMsgs = [];
+			if (!empty($decoded['errors']) && is_array($decoded['errors'])) {
+				foreach ($decoded['errors'] as $err) {
+					$errMsgs[] = isset($err['message']) ? $err['message'] : json_encode($err);
+				}
+			}
+			$msg = !empty($errMsgs) ? implode('; ', $errMsgs) : "Cloudflare D1 query failed (HTTP {$httpCode})";
+			throw new Exception($msg);
+		}
+
+		$first = isset($decoded['result'][0]) && is_array($decoded['result'][0]) ? $decoded['result'][0] : [];
+		if (isset($first['success']) && $first['success'] === false) {
+			throw new Exception("Cloudflare D1 SQL execution error.");
+		}
+
+		$rows = isset($first['results']) && is_array($first['results']) ? $first['results'] : [];
+		$meta = isset($first['meta']) && is_array($first['meta']) ? $first['meta'] : [];
+
+		return new D1Statement(
+			$rows,
+			isset($meta['changes']) ? $meta['changes'] : 0,
+			isset($meta['last_row_id']) ? $meta['last_row_id'] : 0
+		);
+	}
+
+	/**
+	 * Execute multi-statement SQL (without parameters) against Cloudflare D1.
+	 */
+	public static function d1ExecRaw($sql){
+		$accountId = Config::getCfAccountId();
+		$dbId = Config::getCfDatabaseId();
+		$token = Config::getCfApiToken();
+
+		if ($accountId === '' || $dbId === '' || $token === '') {
+			throw new Exception("Missing Cloudflare D1 credentials. Set CF_API_TOKEN, CF_ACCOUNT_ID, and CF_D1_DATABASE_ID.");
+		}
+
+		$url = Config::getCfD1BaseUrl() . "/query";
+		$headers = [
+			"Authorization: Bearer {$token}",
+			"Content-Type: application/json",
+		];
+		$jsonPayload = json_encode(['sql' => (string)$sql]);
+
+		list($httpCode, $responseBody) = self::httpRequest('POST', $url, $headers, $jsonPayload);
+		$decoded = json_decode($responseBody, true);
+		if (!is_array($decoded)) {
+			throw new Exception("Invalid JSON response from Cloudflare D1 (HTTP {$httpCode}).");
+		}
+		if (empty($decoded['success'])) {
+			$errMsgs = [];
+			if (!empty($decoded['errors']) && is_array($decoded['errors'])) {
+				foreach ($decoded['errors'] as $err) {
+					$errMsgs[] = isset($err['message']) ? $err['message'] : json_encode($err);
+				}
+			}
+			throw new Exception(!empty($errMsgs) ? implode('; ', $errMsgs) : "Cloudflare D1 execution failed (HTTP {$httpCode})");
+		}
+		return $decoded;
+	}
+
+	/**
+	 * Fetch Cloudflare D1 database metadata.
+	 */
+	public static function d1Metadata(){
+		$accountId = Config::getCfAccountId();
+		$dbId = Config::getCfDatabaseId();
+		$token = Config::getCfApiToken();
+
+		if ($accountId === '' || $dbId === '' || $token === '') {
+			throw new Exception("Missing Cloudflare D1 credentials. Set CF_API_TOKEN, CF_ACCOUNT_ID, and CF_D1_DATABASE_ID.");
+		}
+
+		$url = Config::getCfD1BaseUrl();
+		$headers = [
+			"Authorization: Bearer {$token}",
+			"Content-Type: application/json",
+		];
+		list($httpCode, $responseBody) = self::httpRequest('GET', $url, $headers);
+		$decoded = json_decode($responseBody, true);
+		if (!is_array($decoded) || empty($decoded['success'])) {
+			$errMsgs = [];
+			if (is_array($decoded) && !empty($decoded['errors'])) {
+				foreach ($decoded['errors'] as $err) {
+					$errMsgs[] = isset($err['message']) ? $err['message'] : json_encode($err);
+				}
+			}
+			throw new Exception(!empty($errMsgs) ? implode('; ', $errMsgs) : "Failed to connect to Cloudflare D1 (HTTP {$httpCode})");
+		}
+		return isset($decoded['result']) ? $decoded['result'] : [];
+	}
+
+	public static function connect(){
+		try {
+			self::d1Query("SELECT 1");
+			return true;
+		} catch (Exception $e) {
+			self::returnedSQlError($e);
+		}
+		return false;
+	}
+
+	private static function normalizeParams($whereValue){
+		if (is_array($whereValue)) {
+			return array_values($whereValue);
+		}
+		return [$whereValue];
+	}
+
+	public static function insert($table, array $columns, array $colValues){
+		try {
+			$colsSql = implode(", ", $columns);
+			$placeholders = implode(", ", array_fill(0, count($columns), "?"));
+			$sql = "INSERT INTO {$table} ({$colsSql}) VALUES ({$placeholders})";
+			self::d1Query($sql, array_values($colValues));
 			return 1;
-		} catch(Exception $e){
-			die($e->getMessage()); 
+		} catch (Exception $e) {
+			self::returnedSQlError($e);
 		}
 	}
 
-	public static function update($table, array $columns,  array $colValues, $where, $whereValue){
-        $con = Db::connect(); 
-        try{
-			$sql = "UPDATE $table SET "; 
-			     foreach ($columns as $key => $data) {
-			     	if($key == (count($columns)- 1)){
-			     		$sql.= " $data = ? "; 
-			     	} else {
-			     		$sql.= " $data = ?, "; 
-			     	}
-			     } 
-			$sql.= "WHERE ";
-			$sql.= $where;
-
-			$query = $con->prepare($sql); 
-
-			if(!is_array($whereValue)){
-				$paramsCount = count($columns) + 1; 
-				$start = 0; 
-				while($start < $paramsCount){
-					$keyData = $start +1; 
-					$lastKey = count($colValues) + 1; 
-
-					if($start == count($colValues)){
-						$query->bindParam($lastKey, $whereValue);
-					} else {
-						$query->bindParam($keyData, $colValues[$start]);
-					}
-
-					$start ++; 
-				} 
-			} else {
-				$start = 0; 
-				$paramsCount = count($whereValue) + count($colValues); 
-
-				while($start < $paramsCount){
-					$keyData = $start + 1;
-					if($keyData <= count($colValues)){
-						$query->bindParam($keyData, $colValues[$start]);
-					} else {
-						$newKey = $start - count($colValues);
-						$query->bindParam($keyData, $whereValue[$newKey]);
-					}
-
-					$start ++;
-				}
+	public static function update($table, array $columns, array $colValues, $where, $whereValue){
+		try {
+			$setParts = [];
+			foreach ($columns as $col) {
+				$setParts[] = " {$col} = ? ";
 			}
-
-			$query->execute(); 
+			$sql = "UPDATE {$table} SET " . implode(", ", $setParts) . " WHERE {$where}";
+			$params = array_merge(array_values($colValues), self::normalizeParams($whereValue));
+			self::d1Query($sql, $params);
 			return 1;
-        } catch(Exception $e){
-        	die($e->getMessage());
-        } 
+		} catch (Exception $e) {
+			self::returnedSQlError($e);
+		}
 	}
 
 	public static function delete($table, $where, $whereValue){
-		$con = self::connect();
-		try{
-			if($where != ""){
-				$query = $con->prepare("DELETE FROM $table WHERE $where ");
-				if(is_array($whereValue)){
-					$start = 0; 
-					while($start < count($whereValue)){
-						$paramKey = $start + 1; 
-						$query->bindParam($paramKey, $whereValue[$start]); 
-						$start ++;
-					}
-				} else {
-					$query->bindParam(1, $whereValue);
-				}
-			} else {
-				$query = $con->prepare("DELETE FROM $table ");
-			}
-			$query->execute(); 
-		} catch(Exception $e){
-			die($e->getMessage()); 
-		}
-	}
-
-	public static function fetchAll($table, $where, $whereValue, $order,$limit){
-		$con = self::connect();
-		if($limit == ""){
-			$limit = ""; 
-		} else {
-			$limit = " LIMIT $limit "; 
-		}
-
-		if($order == ""){
-			$order = "";
-		} else {
-			$order = "ORDER BY $order"; 
-		}
-		try{
-			if($where != ""){
-				$query = $con->prepare("SELECT * FROM $table WHERE $where  $order  $limit ");
-				if(!is_array($whereValue)){
-					$query->bindParam(1, $whereValue);
-				} else {
-					$count = count($whereValue); 
-					$start = 0; 
-					while($start < $count){
-						$paramKey = $start + 1; 
-						$query->bindParam($paramKey, $whereValue[$start]);
-						$start ++;
-					}
-				}
-			}  else {
-				$query = $con->prepare("SELECT * FROM $table  $order  $limit");
-			}
-			$query->execute(); 
-
-			return $query; 
-		} catch(Exception $e){
-			return false; 
-		}
-	}
-
-	public static function fetchSpecial($table, $where, $whereValue, $groupBy, $order,$limit){
-		if($limit == ""){
-			$limit = ""; 
-		} else {
-			$limit = " LIMIT $limit "; 
-		}
-		if($order == ""){
-			$order = "";
-		} else {
-			$order = "ORDER BY $order"; 
-		}
-		if($groupBy == ""){
-			$groupBy = "";
-		} else {
-			$groupBy = "GROUP BY $groupBy"; 
-		}
-		$con = self::connect();
-		try{
-			if($where != ""){
-				$query = $con->prepare("SELECT * FROM $table WHERE $where $groupBy  $order $limit ");
-				if(!is_array($whereValue)){
-					$query->bindParam(1, $whereValue);
-				} else {
-					$count = count($whereValue); 
-					$start = 0; 
-					while($start < $count){
-						$paramKey = $start + 1; 
-						$query->bindParam($paramKey, $whereValue[$start]);
-						$start ++;
-					}
-				}
-			}  else {
-				$query = $con->prepare("SELECT * FROM $table $groupBy  $order $limit");
-			}
-			$query->execute(); 
-			return $query; 
-		} catch(Exception $e){
-			return false; 
-		}
-	}
-
-	public static function fetchCols($table, array $cols,  $where, $whereValue, $order,$limit){
-		$con = self::connect();
-		if($limit == ""){
-			$limit = ""; 
-		} else {
-			$limit = " LIMIT $limit "; 
-		}
-		if($order == ""){
-			$order = "";
-		} else {
-			$order = "ORDER BY $order"; 
-		}
-		try{ 
-			if($where != ""){
-				$sql ="SELECT "; 
-				foreach ($cols as $key => $value) {
-					$lastCol = count($cols) - 1;  
-					if($key == $lastCol){
-						$sql .= $value;
-					} else {
-						$sql .= $value . ", "; 
-					}
-				}
-				 
-				$sql .=  " FROM $table WHERE $where  $order  $limit "; 
-				$query = $con->prepare($sql);
-				if(!is_array($whereValue)){
-					$query->bindParam(1, $whereValue);
-				} else {
-					$count = count($whereValue); 
-					$start = 0; 
-					while($start < $count){
-						$paramKey = $start + 1; 
-						$query->bindParam($paramKey, $whereValue[$start]);
-						$start ++;
-					}
-				}
-			}  else {
-				$sql ="SELECT "; 
-				foreach ($cols as $key => $value) {
-					$lastCol = count($cols) - 1;  
-					if($key == $lastCol){
-						$sql .= $value;
-					} else {
-						$sql .= $value . ", "; 
-					}
-				}
-				 
-				$sql .=  " FROM $table  $order $limit "; 
-				$query = $con->prepare($sql);
-			}
-			$query->execute(); 
-
-			return $query; 
-		} catch(Exception $e){
-			return false; 
-		}
-	}
-
-	public static function fetch($table, $columns,  $whereClause, $whereValue, $orderBy, $limit, $groupBy){
-		if($limit == ""){
-			$limit = ""; 
-		} else {
-			$limit = " LIMIT $limit "; 
-		}
-		if($orderBy == ""){
-			$orderBy = ""; 
-		} else {
-			$orderBy = " ORDER BY $orderBy "; 
-		}
-		if($groupBy == ""){
-			$groupBy = ""; 
-		} else {
-			$groupBy = "GROUP BY $groupBy"; 
-		}
-		$con = self::connect(); 
 		try {
-			if($columns == ""){
-				if($whereValue != ""){
-					$query = $con->prepare("SELECT * FROM $table WHERE $whereClause $groupBy $orderBy $limit");
-					if(is_array($whereValue)){
-						$n = 0; 
-						$countWhereValue = count($whereValue);
-						while($n < $countWhereValue){
-							$paramsCount = $n + 1; 
-							$query->bindParam($paramsCount, $whereValue[$n]);
-							$n++;
-						}
-					} else {
-						$query->bindParam(1, $whereValue); 
-					}
-				} else {
-					$query = $con->prepare("SELECT * FROM $table  $groupBy $orderBy  $limit");
-				}
+			if ($where != "") {
+				$sql = "DELETE FROM {$table} WHERE {$where}";
+				self::d1Query($sql, self::normalizeParams($whereValue));
 			} else {
-				$sql = "SELECT "; 
-				if(is_array($columns)){
-					$colsCount = count($columns); 
-					$start = 0; 
-					while($start < $colsCount){
-						$commas = $start + 1; 
-						if($commas == $colsCount){
-							$sql .= $columns[$start]." ";
-						} else {
-							$sql .= $columns[$start].", "; 
-						}
-						$start ++; 
-					}
-				} else {
-					$sql .= "$columns ";
-				}
-				
-				if($whereValue != ""){
-					$sql .= "FROM $table WHERE $whereClause $groupBy $orderBy $limit"; 
-					$query = $con->prepare($sql); 
-					if(is_array($whereValue)){
-						$n = 0; 
-						$countWhereValue = count($whereValue);
-						while($n < $countWhereValue){
-							$paramsCount = $n + 1; 
-							$query->bindParam($paramsCount, $whereValue[$n]);
-							$n++;
-						}
-					} else {
-						$query->bindParam(1, $whereValue); 
-					}	
-				} else {
-					$sql .= "FROM $table $groupBy $orderBy $limit"; 
-					$query = $con->prepare($sql); 
-				}
+				self::d1Query("DELETE FROM {$table}");
 			}
-			$query->execute(); 
-			return $query;
-		} catch(Exception $e) {
+		} catch (Exception $e) {
+			self::returnedSQlError($e);
+		}
+	}
+
+	public static function fetchAll($table, $where, $whereValue, $order, $limit){
+		$limitSql = ($limit == "") ? "" : " LIMIT {$limit} ";
+		$orderSql = ($order == "") ? "" : " ORDER BY {$order} ";
+		try {
+			if ($where != "") {
+				$sql = "SELECT * FROM {$table} WHERE {$where} {$orderSql} {$limitSql}";
+				return self::d1Query($sql, self::normalizeParams($whereValue));
+			} else {
+				$sql = "SELECT * FROM {$table} {$orderSql} {$limitSql}";
+				return self::d1Query($sql);
+			}
+		} catch (Exception $e) {
+			return false;
+		}
+	}
+
+	public static function fetchSpecial($table, $where, $whereValue, $groupBy, $order, $limit){
+		$limitSql = ($limit == "") ? "" : " LIMIT {$limit} ";
+		$orderSql = ($order == "") ? "" : " ORDER BY {$order} ";
+		$groupSql = ($groupBy == "") ? "" : " GROUP BY {$groupBy} ";
+		try {
+			if ($where != "") {
+				$sql = "SELECT * FROM {$table} WHERE {$where} {$groupSql} {$orderSql} {$limitSql}";
+				return self::d1Query($sql, self::normalizeParams($whereValue));
+			} else {
+				$sql = "SELECT * FROM {$table} {$groupSql} {$orderSql} {$limitSql}";
+				return self::d1Query($sql);
+			}
+		} catch (Exception $e) {
+			return false;
+		}
+	}
+
+	public static function fetchCols($table, array $cols, $where, $whereValue, $order, $limit){
+		$limitSql = ($limit == "") ? "" : " LIMIT {$limit} ";
+		$orderSql = ($order == "") ? "" : " ORDER BY {$order} ";
+		$colsSql = implode(", ", $cols);
+		try {
+			if ($where != "") {
+				$sql = "SELECT {$colsSql} FROM {$table} WHERE {$where} {$orderSql} {$limitSql}";
+				return self::d1Query($sql, self::normalizeParams($whereValue));
+			} else {
+				$sql = "SELECT {$colsSql} FROM {$table} {$orderSql} {$limitSql}";
+				return self::d1Query($sql);
+			}
+		} catch (Exception $e) {
+			return false;
+		}
+	}
+
+	public static function fetch($table, $columns, $whereClause, $whereValue, $orderBy, $limit, $groupBy){
+		$limitSql = ($limit == "") ? "" : " LIMIT {$limit} ";
+		$orderSql = ($orderBy == "") ? "" : " ORDER BY {$orderBy} ";
+		$groupSql = ($groupBy == "") ? "" : " GROUP BY {$groupBy} ";
+
+		try {
+			if ($columns == "") {
+				$colsSql = "*";
+			} elseif (is_array($columns)) {
+				$colsSql = implode(", ", $columns);
+			} else {
+				$colsSql = $columns;
+			}
+
+			$hasWhere = ($whereClause !== "" && $whereValue !== "" && $whereValue !== null && $whereValue !== []);
+			if ($hasWhere) {
+				$sql = "SELECT {$colsSql} FROM {$table} WHERE {$whereClause} {$groupSql} {$orderSql} {$limitSql}";
+				return self::d1Query($sql, self::normalizeParams($whereValue));
+			} else {
+				$sql = "SELECT {$colsSql} FROM {$table} {$groupSql} {$orderSql} {$limitSql}";
+				return self::d1Query($sql);
+			}
+		} catch (Exception $e) {
 			return false;
 		}
 	}
@@ -444,7 +381,7 @@ class Db{
 		if (!$query) {
 			return 0;
 		}
-		if ($query instanceof PDOStatement) {
+		if ($query instanceof D1Statement || $query instanceof PDOStatement) {
 			return $query->rowCount();
 		}
 		if (is_object($query) && method_exists($query, 'rowCount')) {
@@ -460,7 +397,10 @@ class Db{
 		if (!$query) {
 			return null;
 		}
-		if ($query instanceof PDOStatement) {
+		if ($query instanceof D1Statement || $query instanceof PDOStatement) {
+			return $query->fetch(PDO::FETCH_ASSOC);
+		}
+		if (is_object($query) && method_exists($query, 'fetch')) {
 			return $query->fetch(PDO::FETCH_ASSOC);
 		}
 		if ($query instanceof mysqli_result) {
@@ -473,7 +413,10 @@ class Db{
 		if (!$query) {
 			return null;
 		}
-		if ($query instanceof PDOStatement) {
+		if ($query instanceof D1Statement || $query instanceof PDOStatement) {
+			return $query->fetch(PDO::FETCH_NUM);
+		}
+		if (is_object($query) && method_exists($query, 'fetch')) {
 			return $query->fetch(PDO::FETCH_NUM);
 		}
 		if ($query instanceof mysqli_result) {
@@ -488,20 +431,18 @@ class Db{
 	}
 
 	public static function get($table, $colToken, $tokenValue, $field){
-		$con = Db::connect(); 
-		try{
+		try {
 			if (strpos($colToken, '=') === false && strpos($colToken, '?') === false) {
-				$query = $con->prepare("SELECT $field FROM $table WHERE $colToken = ? ");
+				$sql = "SELECT {$field} FROM {$table} WHERE {$colToken} = ?";
 			} else {
-				$query = $con->prepare("SELECT $field FROM $table WHERE $colToken ");
+				$sql = "SELECT {$field} FROM {$table} WHERE {$colToken}";
 			}
-			$query->bindParam(1, $tokenValue);
-			$query->execute();
-			if($query && $query->rowCount()){
-				$data = $query->fetch(PDO::FETCH_NUM);
+			$stmt = self::d1Query($sql, [$tokenValue]);
+			if ($stmt && $stmt->rowCount()) {
+				$data = $stmt->fetch(PDO::FETCH_NUM);
 				return $data ? $data[0] : "";
 			}
-		} catch(Exception $e){
+		} catch (Exception $e) {
 			return "";
 		}
 		return "";
@@ -518,7 +459,7 @@ class Db{
 			$form .="<div class='col-md-$inputDistance'><input type='".$type[$startForm]."' name='".$name[$startForm]."' class='form-control'/></div>";
 			$form .="</div>";
 
-			$startForm ++;
+			$startForm ++; 
 		}
 
 		$form .= "<div class='form-group'>
@@ -532,24 +473,23 @@ class Db{
 		echo $form; 
 	}
 	
-	public static function formSpecial($label, $labelDistance,  $name, $type,  $textAreaLabel, $textAreaName,  $selectLabel, $select, $selectOptions,  $submit){
+	public static function formSpecial($label, $labelDistance, $name, $type, $textAreaLabel, $textAreaName, $selectLabel, $select, $selectOptions, $submit){
 		$form = "<form method='post' class='form-horizontal' action='' style='margin-top: 20px;'>";
 		$startForm = 0; 
 		$totalFields = is_array($name) ? count($name) : 0; 
+		$inputDistance = 12 - (int)$labelDistance;
 		while($startForm < $totalFields){
-			$inputDistance = 12 - (int)$labelDistance; 
 			$form .="<div class='form-group'>";
 			$form .="<label class='col-md-$labelDistance'>".$label[$startForm]."</label>";
 			$form .="<div class='col-md-$inputDistance'><input type='".$type[$startForm]."' name='".$name[$startForm]."' class='form-control'/></div>";
 			$form .="</div>";
 
-			$startForm ++;
+			$startForm ++; 
 		}
 		
 		if(!empty($textAreaLabel) && is_array($textAreaLabel)){
 			$startTextArea = 0; 
 			while($startTextArea < count($textAreaLabel)){
-				$inputDistance = 12 - (int)$labelDistance; 
 				$form .="<div class='form-group'>";
 				$form .="<label class='col-md-$labelDistance'>".$textAreaLabel[$startTextArea]."</label>";
 				$form .="<div class='col-md-$inputDistance'><textarea name='".$textAreaName[$startTextArea]."' class='form-control'></textarea></div>";
@@ -562,7 +502,6 @@ class Db{
 		if(!empty($select) && is_array($select)){
 			$startSelect = 0; 
 			while($startSelect < count($selectLabel)){
-				$inputDistance = 12 - (int)$labelDistance; 
 				$form .="<div class='form-group'>";
 				$form .="<label class='col-md-$labelDistance'>".$selectLabel[$startSelect]."</label>";
 				$form .="<div class='col-md-$inputDistance'><select name='".$select[$startSelect]."' class='form-control'><option value=''>--Select--</option>";

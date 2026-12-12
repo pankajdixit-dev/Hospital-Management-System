@@ -1,0 +1,6 @@
+.env
+.env.local
+.git
+.vscode
+.idea
+Hospital_Management_System/

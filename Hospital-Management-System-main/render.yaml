@@ -4,20 +4,17 @@ services:
     runtime: docker
     plan: free
     region: oregon
+    healthCheckPath: /health.php
     envVars:
       - key: PORT
         value: 10000
-      - key: DB_SERVER
-        value: mysql-1a85412b-maheshchouhanmsk12-c513.a.aivencloud.com
-      - key: DB_PORT
-        value: 26284
-      - key: DB_USERNAME
-        value: avnadmin
-      - key: DB_PASSWORD
+      - key: CF_ACCOUNT_ID
+        value: 32cbc60d58af68dc6887fa102e910269
+      - key: CF_D1_DATABASE_ID
+        value: cad09b26-2be8-4dd3-b788-d9447c4a2b31
+      - key: CF_D1_DATABASE_NAME
+        value: hpms
+      - key: CF_API_TOKEN
         sync: false
-      - key: DB_NAME
-        value: hospital
-      - key: DB_SSL
-        value: "true"
       - key: BASE_URL
         generateValue: false

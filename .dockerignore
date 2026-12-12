@@ -1,0 +1,8 @@
+.env
+.env.local
+.git
+.vscode
+.idea
+Hospital-Management-System-main/.env
+Hospital-Management-System-main/.env.local
+Hospital-Management-System-main/Hospital_Management_System/

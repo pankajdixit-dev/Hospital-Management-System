@@ -12,3 +12,8 @@ $RECYCLE.BIN/
 *.swp
 *.swo
 
+# Environment secrets
+.env
+.env.local
+
+

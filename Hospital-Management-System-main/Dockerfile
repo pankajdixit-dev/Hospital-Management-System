@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
-    && docker-php-ext-install -j$(nproc) mysqli pdo_mysql gd zip \
+    && docker-php-ext-install -j$(nproc) gd zip \
     && a2enmod rewrite headers ssl \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
